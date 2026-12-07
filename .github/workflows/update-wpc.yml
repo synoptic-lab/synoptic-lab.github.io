@@ -1,0 +1,55 @@
+
+name: Update WPC Surface Analysis
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+jobs:
+  update-chart:
+    runs-on: ubuntu-latest
+
+    environment:
+      name: github-pages
+
+    steps:
+      - name: Get repository files
+        uses: actions/checkout@v4
+
+      - name: Install Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install image processing tools
+        run: pip install pillow requests
+
+      - name: Download and convert WPC graphic
+        run: |
+          python - <<'PY'
+          import requests
+          from PIL import Image
+          from io import BytesIO
+
+          url = "https://www.wpc.ncep.noaa.gov/sfc/usfntsfc00wbg.gif"
+
+          response = requests.get(url, timeout=60)
+          response.raise_for_status()
+
+          image = Image.open(BytesIO(response.content))
+          image.convert("RGB").save("WPCtest.png")
+
+          print("WPC graphic successfully downloaded and converted!")
+          PY
+
+      - name: Package website
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: '.'
+
+      - name: Publish updated website
+        uses: actions/deploy-pages@v4
