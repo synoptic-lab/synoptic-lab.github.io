@@ -1,5 +1,5 @@
 
-name: Update WPC Surface Analysis
+name: Update Atlantic Forecast Charts
 
 on:
   workflow_dispatch:
@@ -9,8 +9,12 @@ permissions:
   pages: write
   id-token: write
 
+concurrency:
+  group: github-pages
+  cancel-in-progress: false
+
 jobs:
-  update-chart:
+  update-charts:
     runs-on: ubuntu-latest
 
     environment:
@@ -28,28 +32,373 @@ jobs:
       - name: Install image processing tools
         run: pip install pillow requests
 
-      - name: Download and convert WPC graphic
+      - name: Retrieve Atlantic forecast charts
         run: |
           python - <<'PY'
           import requests
+          import json
+          import html
           from PIL import Image
           from io import BytesIO
+          from pathlib import Path
+          from datetime import datetime, timedelta, timezone
+          from concurrent.futures import ThreadPoolExecutor
 
-          url = "https://www.wpc.ncep.noaa.gov/sfc/usfntsfc00wbg.gif"
+          now = datetime.now(timezone.utc)
+          stamp = now.strftime("%Y-%m-%d %H:%M UTC")
+          root = Path("public")
+          root.mkdir(exist_ok=True)
 
-          response = requests.get(url, timeout=60)
-          response.raise_for_status()
+          WPC = "https://www.wpc.ncep.noaa.gov"
+          OTC = "https://ocean.weather.gov/shtml"
 
-          image = Image.open(BytesIO(response.content))
-          image.convert("RGB").save("WPCtest.png")
+          results = []
 
-          print("WPC graphic successfully downloaded and converted!")
+          def retrieve(url):
+              response = requests.get(
+                  url,
+                  timeout=30,
+                  headers={"Cache-Control": "no-cache"}
+              )
+              response.raise_for_status()
+
+              with Image.open(BytesIO(response.content)) as image:
+                  image.load()
+                  if image.width < 300 or image.height < 200:
+                      raise ValueError("Unexpected image dimensions")
+                  return image.convert("RGB")
+
+          def save_chart(group, title, url, filename, image=None):
+              path = root / filename
+
+              record = {
+                  "group": group,
+                  "title": title,
+                  "source": url,
+                  "file": filename,
+                  "retrieved": None,
+                  "status": "Failed"
+              }
+
+              try:
+                  if image is None:
+                      image = retrieve(url)
+
+                  path.parent.mkdir(parents=True, exist_ok=True)
+                  image.save(path, format="PNG")
+
+                  record["status"] = "Retrieved"
+                  record["retrieved"] = datetime.now(
+                      timezone.utc
+                  ).isoformat()
+
+                  print(f"SUCCESS: {title}", flush=True)
+
+              except Exception as error:
+                  record["error"] = str(error)
+                  print(f"FAILED: {title}: {error}", flush=True)
+
+              return record
+
+          # ----------------------------------------
+          # WPC surface analyses
+          # ----------------------------------------
+
+          for hour in range(0, 24, 3):
+              cycle = f"{hour:02d}"
+
+              results.append(save_chart(
+                  "WPC Surface Analyses",
+                  f"{cycle}z Surface Analysis",
+                  f"{WPC}/sfc/usfntsfc{cycle}wbg.gif",
+                  f"charts/wpc/analysis/{cycle}z.png"
+              ))
+
+          # ----------------------------------------
+          # WPC short-range forecasts
+          # ----------------------------------------
+
+          short_range = {
+              92: 12,
+              93: 18,
+              94: 24,
+              95: 30,
+              96: 36,
+              97: 42,
+              98: 48,
+              99: 60
+          }
+
+          candidate = now.replace(
+              hour=(now.hour // 6) * 6,
+              minute=0,
+              second=0,
+              microsecond=0
+          )
+
+          selected_cycle = None
+          selected_images = {}
+
+          def fetch_short_range(item):
+              identifier, lead = item
+
+              url = (
+                  f"{WPC}/basicwx/"
+                  f"{identifier}fndfd_init_{cycle}.gif"
+              )
+
+              try:
+                  return identifier, retrieve(url)
+              except Exception:
+                  return identifier, None
+
+          for offset in range(8):
+              init = candidate - timedelta(hours=6 * offset)
+              cycle = init.strftime("%Y%m%d%H")
+
+              print(f"Checking WPC initialization {cycle}", flush=True)
+
+              try:
+                  first_url = (
+                      f"{WPC}/basicwx/"
+                      f"92fndfd_init_{cycle}.gif"
+                  )
+                  first_image = retrieve(first_url)
+
+              except Exception:
+                  continue
+
+              remaining = [
+                  item for item in short_range.items()
+                  if item[0] != 92
+              ]
+
+              with ThreadPoolExecutor(max_workers=4) as pool:
+                  images = dict(pool.map(fetch_short_range, remaining))
+
+              images[92] = first_image
+
+              if all(image is not None for image in images.values()):
+                  selected_cycle = cycle
+                  selected_images = images
+                  break
+
+          if selected_cycle:
+              print(
+                  f"Selected WPC cycle: {selected_cycle}",
+                  flush=True
+              )
+
+              for identifier, lead in short_range.items():
+                  results.append(save_chart(
+                      "WPC Short-Range Forecasts",
+                      f"{lead}-Hour Forecast",
+                      f"{WPC}/basicwx/{identifier}fndfd_init_{selected_cycle}.gif",
+                      f"charts/wpc/short-range/{lead:03d}hr.png",
+                      selected_images[identifier]
+                  ))
+
+          else:
+              print("No complete WPC short-range cycle found.")
+
+              for identifier, lead in short_range.items():
+                  results.append({
+                      "group": "WPC Short-Range Forecasts",
+                      "title": f"{lead}-Hour Forecast",
+                      "source": f"{WPC}/#page=frt",
+                      "file": f"charts/wpc/short-range/{lead:03d}hr.png",
+                      "retrieved": None,
+                      "status": "Failed",
+                      "error": "No complete initialization found"
+                  })
+
+          # ----------------------------------------
+          # WPC medium-range forecasts
+          # ----------------------------------------
+
+          for lead in [72, 96, 120, 144, 168]:
+              results.append(save_chart(
+                  "WPC Medium-Range Forecasts",
+                  f"{lead}-Hour Forecast",
+                  f"{WPC}/medr/display/wpcwx+frontsf{lead:03d}.gif",
+                  f"charts/wpc/medium-range/{lead:03d}hr.png"
+              ))
+
+          # ----------------------------------------
+          # OTC Western Atlantic surface analysis
+          # ----------------------------------------
+
+          results.append(save_chart(
+              "OTC Western Atlantic Analysis",
+              "Latest Surface Analysis",
+              f"{OTC}/A_west_00hrsfc.gif",
+              "charts/otc/analysis/latest.png"
+          ))
+
+          # ----------------------------------------
+          # OTC Atlantic surface forecasts
+          # ----------------------------------------
+
+          for lead in [24, 48, 72, 96]:
+              results.append(save_chart(
+                  "OTC Atlantic Surface Forecasts",
+                  f"{lead}-Hour Forecast",
+                  f"{OTC}/A_{lead}hrsfc.gif",
+                  f"charts/otc/forecast/{lead:03d}hr.png"
+              ))
+
+          # ----------------------------------------
+          # Generate machine-readable inventory
+          # ----------------------------------------
+
+          success = sum(
+              item["status"] == "Retrieved"
+              for item in results
+          )
+
+          manifest = {
+              "generated_utc": stamp,
+              "wpc_short_range_initialization": selected_cycle,
+              "total": len(results),
+              "successful": success,
+              "charts": results
+          }
+
+          (root / "manifest.json").write_text(
+              json.dumps(manifest, indent=2)
+          )
+
+          # ----------------------------------------
+          # Generate website homepage
+          # ----------------------------------------
+
+          page = """
+          <!DOCTYPE html>
+          <html lang="en">
+          <head>
+          <meta charset="UTF-8">
+          <meta name="viewport" content="width=device-width, initial-scale=1">
+          <title>Synoptic Lab | Atlantic Forecast Charts</title>
+          <style>
+          body {
+              font-family: Arial, sans-serif;
+              background: #f4f6f8;
+              color: #263442;
+              max-width: 1100px;
+              margin: 40px auto;
+              padding: 0 20px;
+          }
+          h1 { color: #18354d; margin-bottom: 5px; }
+          h2 { color: #18354d; font-size: 20px; }
+          .subtitle { color: #667788; }
+          .summary, section {
+              background: white;
+              border: 1px solid #dce2e8;
+              border-radius: 8px;
+              padding: 20px;
+              margin: 20px 0;
+          }
+          table {
+              width: 100%;
+              border-collapse: collapse;
+          }
+          td, th {
+              padding: 12px 8px;
+              text-align: left;
+              border-bottom: 1px solid #e6e9ed;
+          }
+          a { color: #17669c; text-decoration: none; }
+          a:hover { text-decoration: underline; }
+          .ok { color: #237849; }
+          .fail { color: #b42318; }
+          footer {
+              color: #667788;
+              font-size: 13px;
+              margin: 30px 0;
+          }
+          </style>
+          </head>
+          <body>
+          <h1>Synoptic Lab</h1>
+          <p class="subtitle">Atlantic Forecast Chart Collection</p>
+          """
+
+          page += f"""
+          <div class="summary">
+          <b>Last retrieval:</b> {stamp}<br>
+          <b>Graphics retrieved:</b> {success} of {len(results)}<br>
+          <b>WPC short-range initialization:</b>
+          {selected_cycle or 'Unavailable'}<br>
+          <b>Note:</b> Retrieval success does not establish chart freshness.
+          Check the valid and issuance times on each graphic.<br><br>
+          <a href="manifest.json">Machine-readable chart inventory (JSON)</a>
+          </div>
+          """
+
+          groups = list(dict.fromkeys(
+              item["group"] for item in results
+          ))
+
+          for group in groups:
+              page += f"<section><h2>{html.escape(group)}</h2>"
+              page += """
+              <table>
+              <tr>
+              <th>Product</th>
+              <th>Graphic</th>
+              <th>Original Source</th>
+              <th>Status</th>
+              </tr>
+              """
+
+              for item in results:
+                  if item["group"] != group:
+                      continue
+
+                  good = item["status"] == "Retrieved"
+
+                  graphic = (
+                      f'<a href="{item["file"]}">View PNG</a>'
+                      if good else "Unavailable"
+                  )
+
+                  css = "ok" if good else "fail"
+
+                  page += f"""
+                  <tr>
+                  <td>{html.escape(item["title"])}</td>
+                  <td>{graphic}</td>
+                  <td><a href="{html.escape(item["source"])}">NOAA</a></td>
+                  <td class="{css}">{item["status"]}</td>
+                  </tr>
+                  """
+
+              page += "</table></section>"
+
+          page += """
+          <footer>
+          Experimental personal project.
+          Not an official NOAA or NWS website.
+          Original forecast graphics courtesy of NOAA/NWS.
+          Consult official NOAA sources for operational decisions.
+          </footer>
+          </body>
+          </html>
+          """
+
+          (root / "index.html").write_text(page)
+
+          print(f"Retrieved {success} of {len(results)} graphics.")
+
+          if success == 0:
+              raise RuntimeError("No graphics retrieved; deployment stopped")
+
           PY
 
       - name: Package website
         uses: actions/upload-pages-artifact@v3
         with:
-          path: '.'
+          path: public
 
       - name: Publish updated website
         uses: actions/deploy-pages@v4
